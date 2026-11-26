@@ -1,10 +1,26 @@
+"""
+Trust in Government - Departures Board (2015-2019)
+--------------------------------------------------
+Builds a little train-station style flip board and opens it in your browser.
+Pick a year (or use the left/right arrow keys) and the letters flip to:
+  - the 5 most trusted countries
+  - Lithuania and Latvia
+  - the 5 least trusted countries
+Each line shows: rank, country name, index number.
 
+EVERY number comes straight from your CSV files. Before the page is saved the
+script re-reads the files and checks each value and rank on the page against
+them - if anything doesn't match, it stops with an error instead of saving.
+
+Install once (in the Terminal):
+    python3 -m pip install pandas
+"""
 
 import json
 import webbrowser
 from pathlib import Path
 
-import pandas as p
+import pandas as pd
 
 # ---------------------------------------------------------------------------
 # Folder with 2015.csv ... 2019.csv (the page is saved here too)
@@ -32,47 +48,66 @@ def first_existing(df: pd.DataFrame, candidates: list[str]) -> str:
     raise KeyError(f"None of {candidates} found in columns {list(df.columns)}")
 
 
-def load_year(year: int) -> pd.DataFrame:
+def load_year(year: int):
+    """Returns (table, info). Only values that exist in the file are used."""
     df = pd.read_csv(DATA_DIR / f"{year}.csv")
-    out = pd.DataFrame(
+    country_col = first_existing(df, COUNTRY_COLS)
+    trust_col = first_existing(df, TRUST_COLS)
+
+    table = pd.DataFrame(
         {
-            "Country": df[first_existing(df, COUNTRY_COLS)].str.strip(),
-            "Index": pd.to_numeric(df[first_existing(df, TRUST_COLS)], errors="coerce"),
+            "country": df[country_col].str.strip(),
+            "trust": pd.to_numeric(df[trust_col], errors="coerce"),
         }
     )
-    dropped = out[out["Index"].isna()]["Country"].tolist()
-    if dropped:
-        print(f"  {year}: no trust value for {dropped} - left out of the ranking")
-    out = out.dropna(subset=["Index"])
+    missing = table[table["trust"].isna()]["country"].tolist()
+    table = table.dropna(subset=["trust"])
 
-    # Rank 1 = most trusted. Ties share the same (best) rank.
-    out["Rank"] = out["Index"].rank(ascending=False, method="min").astype(int)
-    return out.sort_values(["Index", "Country"], ascending=[False, True])
+    # Rank 1 = most trusted. Tied countries share the same (best) rank.
+    table["rank"] = table["trust"].rank(ascending=False, method="min").astype(int)
+    table = table.sort_values(["trust", "country"], ascending=[False, True]).reset_index(drop=True)
+
+    info = {"column": trust_col, "ranked": len(table), "missing": missing}
+    return table, info
 
 
-def to_records(df: pd.DataFrame) -> list[dict]:
+def to_records(table: pd.DataFrame) -> list[dict]:
+    # zip over plain columns (not itertuples) so nothing gets mixed up
     return [
-        {
-            "rank": int(r.Rank),
-            "country": r.Country,
-            "index": round(float(r.Index), 3),
-            "hl": r.Country in HIGHLIGHT,
-        }
-        for r in df.itertuples()
+        {"rank": int(rk), "country": c, "value": float(v), "hl": c in HIGHLIGHT}
+        for rk, c, v in zip(table["rank"], table["country"], table["trust"])
     ]
 
 
-def build_year(df: pd.DataFrame) -> dict:
-    top = df.head(N_EXTREMES)
-    bottom = df.tail(N_EXTREMES)
-    picked = set(top["Country"]) | set(bottom["Country"])
-    middle = df[df["Country"].isin(HIGHLIGHT) & ~df["Country"].isin(picked)]
-    return {
-        "total": len(df),
-        "top": to_records(top),
-        "middle": to_records(middle),
-        "bottom": to_records(bottom),
-    }
+def build_year(table: pd.DataFrame) -> dict:
+    top = table.head(N_EXTREMES)
+    bottom = table.tail(N_EXTREMES)
+    picked = set(top["country"]) | set(bottom["country"])
+    middle = table[table["country"].isin(HIGHLIGHT) & ~table["country"].isin(picked)]
+    return {"top": to_records(top), "middle": to_records(middle), "bottom": to_records(bottom)}
+
+
+def verify(data: dict) -> None:
+    """Re-read the raw CSVs and compare every shown value and rank."""
+    checked = 0
+    for year in YEARS:
+        raw = pd.read_csv(DATA_DIR / f"{year}.csv")
+        c_col, t_col = first_existing(raw, COUNTRY_COLS), first_existing(raw, TRUST_COLS)
+        names = raw[c_col].str.strip()
+        values = pd.to_numeric(raw[t_col], errors="coerce")
+        lookup = dict(zip(names, values))
+        all_values = values.dropna()
+
+        for group in ("top", "middle", "bottom"):
+            for rec in data[str(year)][group]:
+                raw_value = lookup.get(rec["country"])
+                if raw_value is None or pd.isna(raw_value) or abs(raw_value - rec["value"]) > 1e-12:
+                    raise ValueError(f"{year} {rec['country']}: page value {rec['value']} != file value {raw_value}")
+                expected_rank = int((all_values > raw_value).sum()) + 1
+                if expected_rank != rec["rank"]:
+                    raise ValueError(f"{year} {rec['country']}: page rank {rec['rank']} != expected {expected_rank}")
+                checked += 1
+    print(f"Verified: all {checked} rows on the page match the CSV files.")
 
 
 HTML = """<!DOCTYPE html>
@@ -80,160 +115,230 @@ HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Trust in Government</title>
+<title>Trust in Government - Departures</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Oswald:wght@500;600&family=Roboto+Mono:wght@500;700&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg: #090b10;
-    --panel: #11151d;
-    --border: #1f2633;
-    --text: #e8ecf4;
-    --muted: #7d8799;
-    --green: #34d399;
-    --red: #f87171;
-    --gold: #fbbf24;
-    --blue: #60a5fa;
+    --bg: #100e0c;
+    --board: #1a1714;
+    --edge: #2f2a24;
+    --cream: #f4ead3;
+    --amber: #ffc24d;
+    --brass: #c9a24b;
+    --muted: #8d836f;
+    --green: #5be08a;
+    --red: #ff6b5e;
+    --tw: clamp(11px, 2.2vw, 22px);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    min-height: 100vh;
-    background:
-      radial-gradient(900px 500px at 15% -10%, rgba(52, 211, 153, .08), transparent 60%),
-      radial-gradient(900px 500px at 90% 110%, rgba(248, 113, 113, .08), transparent 60%),
-      var(--bg);
-    color: var(--text);
-    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    -webkit-font-smoothing: antialiased;
-    padding: 56px 24px 72px;
+    min-height: 100vh; background: var(--bg); color: var(--cream);
+    font-family: "Oswald", "Arial Narrow", sans-serif;
+    padding: 40px 20px 70px;
   }
-  .wrap { max-width: 1120px; margin: 0 auto; }
-  header { margin-bottom: 36px; }
-  .eyebrow {
-    font-size: 12px; letter-spacing: .18em; text-transform: uppercase;
-    color: var(--muted); font-weight: 600; margin-bottom: 12px;
-  }
-  h1 { font-size: clamp(30px, 5vw, 46px); font-weight: 700; letter-spacing: -.02em; }
-  .sub { color: var(--muted); margin-top: 10px; font-size: 15px; max-width: 620px; line-height: 1.55; }
+  .station { max-width: 980px; margin: 0 auto; }
 
-  .years {
-    display: inline-flex; gap: 6px; padding: 5px; margin: 30px 0 34px;
-    background: var(--panel); border: 1px solid var(--border); border-radius: 999px;
-  }
-  .years button {
-    all: unset; cursor: pointer; padding: 9px 20px; border-radius: 999px;
-    font-size: 14px; font-weight: 600; color: var(--muted);
-    transition: color .2s, background .2s;
-  }
-  .years button:hover { color: var(--text); }
-  .years button.active { background: var(--text); color: var(--bg); }
-  .years button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+  /* ---------- header ---------- */
+  .sign { text-align: center; margin-bottom: 30px; }
+  .title-tiles { display: inline-flex; gap: 3px; flex-wrap: wrap; justify-content: center; }
+  .small { color: var(--muted); letter-spacing: .28em; text-transform: uppercase; font-size: 13px; margin-top: 14px; }
 
-  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
-  @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
-
-  .card {
-    background: var(--panel); border: 1px solid var(--border);
-    border-radius: 20px; padding: 24px 22px 14px;
+  .picker { display: flex; justify-content: center; align-items: center; gap: 10px; margin-bottom: 30px; flex-wrap: wrap; }
+  .picker .lbl { color: var(--muted); letter-spacing: .22em; font-size: 12px; text-transform: uppercase; margin-right: 6px; }
+  .picker button {
+    all: unset; cursor: pointer; padding: 8px 18px; border-radius: 5px;
+    background: #231f1a; border: 2px solid var(--edge); color: var(--cream);
+    font: 600 17px "Oswald", sans-serif; letter-spacing: .08em;
+    transition: transform .12s, background .2s, color .2s, border-color .2s;
   }
-  .card h2 {
-    display: flex; align-items: center; gap: 10px;
-    font-size: 13px; letter-spacing: .12em; text-transform: uppercase;
-    font-weight: 600; margin-bottom: 8px;
+  .picker button:hover { transform: translateY(-2px); border-color: var(--brass); }
+  .picker button.active { background: var(--amber); color: #1b1305; border-color: var(--amber); box-shadow: 0 0 18px rgba(255,194,77,.35); }
+  .picker button:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; }
+
+  /* ---------- boards ---------- */
+  .board {
+    position: relative; background: var(--board); border: 3px solid var(--edge);
+    border-radius: 16px; padding: 26px 26px 20px; margin-bottom: 26px; overflow-x: auto;
   }
-  .dot { width: 8px; height: 8px; border-radius: 50%; }
-  .card.top h2 { color: var(--green); }   .card.top .dot { background: var(--green); }
-  .card.mid h2 { color: var(--gold); }    .card.mid .dot { background: var(--gold); }
-  .card.bot h2 { color: var(--red); }     .card.bot .dot { background: var(--red); }
-
-  .cols {
-    display: grid; grid-template-columns: 64px 1fr auto; gap: 12px;
-    padding: 6px 0 10px; font-size: 11px; letter-spacing: .1em;
-    text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--border);
+  .board::before, .board::after {            /* little brass screws */
+    content: ""; position: absolute; top: 10px; width: 8px; height: 8px; border-radius: 50%;
+    background: radial-gradient(circle at 30% 30%, #e8cf8c, #8a6d2b);
   }
-  .row {
-    display: grid; grid-template-columns: 64px 1fr auto; gap: 12px; align-items: center;
-    padding: 15px 0; border-bottom: 1px solid var(--border);
-    opacity: 0; animation: rise .45s ease forwards;
+  .board::before { left: 12px; } .board::after { right: 12px; }
+
+  .plate {
+    display: inline-flex; align-items: center; gap: 10px; margin-bottom: 18px;
+    background: var(--brass); color: #1b1405; padding: 5px 16px 5px 12px; border-radius: 4px;
+    font-weight: 600; letter-spacing: .16em; text-transform: uppercase; font-size: 15px;
   }
-  .row:last-child { border-bottom: none; }
-  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .lamp { width: 11px; height: 11px; border-radius: 50%; background: var(--c); box-shadow: 0 0 10px var(--c), inset 0 0 3px rgba(255,255,255,.6); }
 
-  .rank { font-size: 15px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .rank small { font-size: 11px; font-weight: 500; opacity: .7; }
-  .country { font-size: 16px; font-weight: 500; }
-  .index { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
-  .card.top .index { color: var(--green); }
-  .card.bot .index { color: var(--red); }
-  .card.mid .index { color: var(--gold); }
+  .line { display: flex; align-items: center; gap: calc(var(--tw) * 1.1); padding: 7px 8px; border-radius: 8px; width: max-content; }
+  .line.head { padding-bottom: 6px; }
+  .line.head span { color: var(--muted); font-size: 12px; letter-spacing: .2em; text-transform: uppercase; }
+  .group { display: inline-flex; gap: 3px; }
+  .rankcol { width: calc(var(--tw) * 3.8 + 6px); }
+  .countrycol { width: calc(var(--tw) * 1.15 * __CTILES__ + 3px * (__CTILES__ - 1)); }
+  .valuecol { width: calc(var(--tw) * 1.15 * 5 + 12px); }
 
-  .row.hl { background: rgba(251, 191, 36, .07); margin: 0 -12px; padding-left: 12px; padding-right: 12px; border-radius: 12px; border-bottom-color: transparent; }
-  .row.hl .country { color: var(--gold); font-weight: 600; }
-  .row.hl .rank { color: var(--gold); }
-  .row.hl .index { color: var(--gold); }
+  .line.hl { background: rgba(255, 194, 77, .10); box-shadow: inset 4px 0 0 var(--amber); }
+  .line.hl .tile { color: var(--amber); }
 
-  footer { margin-top: 30px; color: var(--muted); font-size: 12.5px; line-height: 1.6; max-width: 760px; }
+  /* ---------- flip tiles ---------- */
+  .tile {
+    width: calc(var(--tw) * 1.15); height: calc(var(--tw) * 1.75);
+    display: grid; place-items: center; border-radius: 4px;
+    font: 700 calc(var(--tw) * 1.2) "Roboto Mono", ui-monospace, Menlo, monospace;
+    color: var(--cream); user-select: none;
+    background: linear-gradient(#2a2520 0 48%, #0c0a08 48% 52%, #221e19 52% 100%);
+    box-shadow: 0 2px 4px rgba(0,0,0,.55);
+  }
+  .tile.big { width: calc(var(--tw) * 1.55); height: calc(var(--tw) * 2.3); font-size: calc(var(--tw) * 1.7); color: var(--amber); }
+  .tile.gap { background: none; box-shadow: none; width: calc(var(--tw) * .9); }
+
+  footer { margin-top: 10px; color: var(--muted); font-size: 14px; line-height: 1.7; letter-spacing: .03em; font-family: "Roboto Mono", ui-monospace, monospace; }
+  footer b { color: var(--cream); font-weight: 700; }
+  footer p { margin-bottom: 8px; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div class="eyebrow">World Happiness Report &middot; 2015&ndash;2019</div>
-    <h1>Trust in Government</h1>
-    <p class="sub">The five most trusted countries, Lithuania and Latvia, and the five least trusted &mdash; year by year.</p>
-  </header>
+<div class="station">
+  <div class="sign">
+    <div class="title-tiles" id="title"></div>
+    <div class="small">Departures &middot; World Happiness Report 2015&ndash;2019</div>
+  </div>
 
-  <nav class="years" id="years" aria-label="Year"></nav>
+  <div class="picker" id="picker"><span class="lbl">Select year</span></div>
 
-  <main class="grid" id="grid"></main>
+  <section class="board" id="board-top">
+    <div class="plate"><span class="lamp" style="--c:var(--green)"></span>Most trusted</div>
+    <div class="line head"><span class="rankcol">Rank</span><span class="countrycol">Country</span><span class="valuecol">Index</span></div>
+    <div class="rows"></div>
+  </section>
 
-  <footer>
-    Index = the &ldquo;Trust (Government Corruption)&rdquo; value in the 2015&ndash;2017 files and
-    &ldquo;Perceptions of corruption&rdquo; in 2018&ndash;2019. Higher means more trust. Rank 1 is the most trusted;
-    tied countries share a rank. Use the &larr; &rarr; keys to switch years.
-  </footer>
+  <section class="board" id="board-middle">
+    <div class="plate"><span class="lamp" style="--c:var(--amber)"></span>Lithuania &amp; Latvia</div>
+    <div class="line head"><span class="rankcol">Rank</span><span class="countrycol">Country</span><span class="valuecol">Index</span></div>
+    <div class="rows"></div>
+  </section>
+
+  <section class="board" id="board-bottom">
+    <div class="plate"><span class="lamp" style="--c:var(--red)"></span>Least trusted</div>
+    <div class="line head"><span class="rankcol">Rank</span><span class="countrycol">Country</span><span class="valuecol">Index</span></div>
+    <div class="rows"></div>
+  </section>
+
+  <footer id="notes"></footer>
 </div>
 
 <script>
 const DATA = __DATA__;
+const META = __META__;
+const CTILES = __CTILES__;
 const years = Object.keys(DATA).sort();
-let current = years[0];
+const CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let current = null;
 
-const yearsEl = document.getElementById("years");
-const gridEl = document.getElementById("grid");
+function makeTiles(container, n, extraClass) {
+  container.innerHTML = "";
+  const tiles = [];
+  for (let i = 0; i < n; i++) {
+    const t = document.createElement("span");
+    t.className = "tile" + (extraClass ? " " + extraClass : "");
+    t.textContent = " ";
+    container.appendChild(t);
+    tiles.push(t);
+  }
+  return tiles;
+}
 
-years.forEach(y => {
-  const b = document.createElement("button");
-  b.textContent = y;
-  b.onclick = () => show(y);
-  yearsEl.appendChild(b);
+function setTile(tile, ch, delay) {
+  const target = ch === " " ? "\u00a0" : ch;
+  if (tile.dataset.ch === ch) return;
+  tile.dataset.ch = ch;
+  if (reduce) { tile.textContent = target; return; }
+  const steps = ch === " " ? 2 : 3 + Math.floor(Math.random() * 4);
+  let i = 0;
+  setTimeout(function tick() {
+    const last = i === steps;
+    tile.textContent = last ? target : CHARS[Math.floor(Math.random() * CHARS.length)];
+    tile.animate(
+      [{ transform: "rotateX(85deg)" }, { transform: "rotateX(0deg)" }],
+      { duration: 110, easing: "ease-out" }
+    );
+    i++;
+    if (!last) setTimeout(tick, 55);
+  }, delay);
+}
+
+function writeText(tiles, text, baseDelay) {
+  const chars = text.toUpperCase().padEnd(tiles.length, " ").slice(0, tiles.length).split("");
+  chars.forEach((ch, i) => setTile(tiles[i], ch, baseDelay + i * 14));
+}
+
+/* title */
+const titleEl = document.getElementById("title");
+const titleTiles = makeTiles(titleEl, "TRUST IN GOVERNMENT".length, "big");
+titleTiles.forEach((t, i) => { if ("TRUST IN GOVERNMENT"[i] === " ") t.classList.add("gap"); });
+setTimeout(() => writeText(titleTiles, "TRUST IN GOVERNMENT", 0), 150);
+
+/* boards: build the line elements once, reuse them when the year changes */
+const boards = {};
+["top", "middle", "bottom"].forEach(name => {
+  boards[name] = { section: document.getElementById("board-" + name),
+                   rowsEl: document.querySelector("#board-" + name + " .rows"), lines: [] };
 });
 
-function card(cls, title, rows, total, offset) {
-  if (!rows.length) return "";
-  const body = rows.map((r, i) => `
-    <div class="row ${r.hl ? "hl" : ""}" style="animation-delay:${(offset + i) * 45}ms">
-      <div class="rank">#${r.rank} <small>/ ${total}</small></div>
-      <div class="country">${r.country}</div>
-      <div class="index">${r.index.toFixed(3)}</div>
-    </div>`).join("");
-  return `
-    <section class="card ${cls}">
-      <h2><span class="dot"></span>${title}</h2>
-      <div class="cols"><span>Rank</span><span>Country</span><span>Index</span></div>
-      ${body}
-    </section>`;
+function ensureLines(board, n) {
+  while (board.lines.length < n) {
+    const line = document.createElement("div");
+    line.className = "line";
+    const r = document.createElement("div"); r.className = "group rankcol";
+    const c = document.createElement("div"); c.className = "group countrycol";
+    const v = document.createElement("div"); v.className = "group valuecol";
+    line.append(r, c, v);
+    board.rowsEl.appendChild(line);
+    board.lines.push({ el: line, rank: makeTiles(r, 3), country: makeTiles(c, CTILES), value: makeTiles(v, 5) });
+  }
+  board.lines.forEach((l, i) => { l.el.style.display = i < n ? "flex" : "none"; });
 }
 
 function show(y) {
   current = y;
-  const d = DATA[y];
-  [...yearsEl.children].forEach(b => b.classList.toggle("active", b.textContent === y));
-  gridEl.innerHTML =
-    card("top", "Most trusted", d.top, d.total, 0) +
-    card("mid", "Lithuania &amp; Latvia", d.middle, d.total, 2) +
-    card("bot", "Least trusted", d.bottom, d.total, 4);
+  [...document.querySelectorAll("#picker button")].forEach(b => b.classList.toggle("active", b.textContent === y));
+  let rowNo = 0;
+  ["top", "middle", "bottom"].forEach(name => {
+    const board = boards[name];
+    const recs = DATA[y][name];
+    board.section.style.display = recs.length ? "block" : "none";
+    ensureLines(board, recs.length);
+    recs.forEach((rec, i) => {
+      const line = board.lines[i];
+      line.el.classList.toggle("hl", rec.hl);
+      const d = rowNo * 70;
+      writeText(line.rank, String(rec.rank).padStart(3, " "), d);
+      writeText(line.country, rec.country, d);
+      writeText(line.value, rec.value.toFixed(3), d);
+      rowNo++;
+    });
+  });
+
+  const m = META[y];
+  let html = `<p><b>${y}</b> &middot; ${m.ranked} countries ranked on the column &ldquo;${m.column}&rdquo; from ${y}.csv.</p>`;
+  if (m.missing.length) html += `<p>No value in the file for ${m.missing.join(", ")} &mdash; not ranked.</p>`;
+  html += `<p>Index = the value in that column (higher = more trust). Rank 1 = most trusted; tied countries share a rank. Use &larr; &rarr; to change year.</p>`;
+  document.getElementById("notes").innerHTML = html;
 }
+
+const picker = document.getElementById("picker");
+years.forEach(y => {
+  const b = document.createElement("button");
+  b.textContent = y;
+  b.onclick = () => show(y);
+  picker.appendChild(b);
+});
 
 document.addEventListener("keydown", e => {
   const i = years.indexOf(current);
@@ -241,7 +346,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "ArrowLeft" && i > 0) show(years[i - 1]);
 });
 
-show(current);
+show(years[0]);
 </script>
 </body>
 </html>
@@ -249,8 +354,19 @@ show(current);
 
 
 def main() -> None:
-    data = {str(y): build_year(load_year(y)) for y in YEARS}
-    html = HTML.replace("__DATA__", json.dumps(data, ensure_ascii=False))
+    tables, meta, data = {}, {}, {}
+    for y in YEARS:
+        tables[y], meta[str(y)] = load_year(y)
+        data[str(y)] = build_year(tables[y])
+
+    verify(data)  # stops here if anything on the page differs from the files
+
+    longest = max(len(r["country"]) for d in data.values() for g in d.values() for r in g)
+    html = (
+        HTML.replace("__DATA__", json.dumps(data))
+        .replace("__META__", json.dumps(meta))
+        .replace("__CTILES__", str(longest))
+    )
     OUTPUT_HTML.write_text(html, encoding="utf-8")
     print(f"Saved: {OUTPUT_HTML}")
     webbrowser.open(OUTPUT_HTML.as_uri())
