@@ -4,7 +4,7 @@ import json
 import webbrowser
 from pathlib import Path
 
-import pandas as pd
+import pandas as p
 
 # ---------------------------------------------------------------------------
 # Folder with 2015.csv ... 2019.csv (the page is saved here too)
